@@ -941,17 +941,19 @@ fn main() -> Result<(), slint::PlatformError> {
                                     let now_local = chrono::Local::now();
                                     let now_local_mins = now_local.hour() * 60 + now_local.minute();
                                     let now_utc_unix = chrono::Utc::now().timestamp();
+                                    let now_utc = chrono::Utc::now();
                                     let accounts: Vec<_> = p.cards.iter().map(|card| {
                                         (
                                             card.id.clone(),
                                             card.account_key.clone(),
                                             card.has_5h_window(),
                                             card.primary_5h_percent(),
+                                            card.primary_5h_resets_in(now_utc),
                                         )
                                     }).collect();
-                                    for (id, key, has_5h, pct) in accounts {
+                                    for (id, key, has_5h, pct, resets_in) in accounts {
                                         if activation::should_auto_trigger(
-                                            &p.activation, &id, &key, has_5h, pct, now_local_mins, now_utc_unix,
+                                            &p.activation, &id, &key, has_5h, pct, resets_in, now_local_mins, now_utc_unix,
                                         ) {
                                             spawn_activation_trigger(&mut p, &bus, id, key);
                                         }

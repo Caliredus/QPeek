@@ -194,12 +194,19 @@ impl Card {
     }
 
     pub fn primary_5h_percent(&self) -> Option<f32> {
+        self.primary_5h().map(|metric| metric.percent)
+    }
+
+    /// 5 saatlik pencerenin sıfırlanmasına kalan saniye (çekirdek bildirdiyse; geçmişse negatif).
+    pub fn primary_5h_resets_in(&self, now: DateTime<Utc>) -> Option<i64> {
+        self.primary_5h()?.resets_at.map(|at| (at - now).num_seconds())
+    }
+
+    fn primary_5h(&self) -> Option<&Metric> {
         if self.failed {
             return None;
         }
-        self.bars()
-            .find(|metric| metric.window_minutes == Some(300))
-            .map(|metric| metric.percent)
+        self.bars().find(|metric| metric.window_minutes == Some(300))
     }
 }
 

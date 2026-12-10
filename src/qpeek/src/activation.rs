@@ -12,7 +12,27 @@ use crate::accounts;
 
 const MINUTES_PER_DAY: u32 = 24 * 60;
 const CATCH_UP_MINUTES: u32 = 60;
-const COOLDOWN_SECONDS: i64 = 295 * 60;
+/// Tetiklemeden sonra kısa kilit: yeni açılan pencere ilk dakikalarda "taze" (≈5 sa kaldı)
+/// göründüğü için hemen ikinci kez tetiklenmesin. Pencerenin açık olup olmadığına
+/// `resets_at` karar verir; eski 4 sa 55 dk kilit sıfırlanma anını kaçırıp turu ~10 saate uzatıyordu.
+const COOLDOWN_SECONDS: i64 = 10 * 60;
+/// Boştaki pencereyi çekirdek "şimdi + 5 sa" sıfırlanma zamanıyla bildirir; bu kadar ya da
+/// daha uzun süre kalan pencere başlamamış sayılır.
+const IDLE_FRESH_WINDOW_SECONDS: i64 = 295 * 60;
+const IDLE_USED_PERCENT: f32 = 0.5;
+
+/// 5 saatlik pencere boşta mı (yeni bir oturum başlatılabilir mi)?
+/// - Sıfırlanma zamanı geçmişse: pencere bitmiştir, kullanım ne gösterirse göstersin boştadır.
+/// - Sıfırlanma zamanı yoksa: kullanım ~0 ise boştadır.
+/// - Sıfırlanma zamanı ilerideyse: yalnız kullanım ~0 ve kalan süre ~5 sa ise (başlamamış) boştadır.
+pub fn window_is_idle(used_pct: f32, resets_in_secs: Option<i64>) -> bool {
+    let unused = used_pct <= IDLE_USED_PERCENT;
+    match resets_in_secs {
+        Some(secs) if secs <= 0 => true,
+        Some(secs) => unused && secs >= IDLE_FRESH_WINDOW_SECONDS,
+        None => unused,
+    }
+}
 const TRIGGER_TIMEOUT: Duration = Duration::from_secs(45);
 const CLI_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
@@ -165,12 +185,14 @@ pub fn effective_schedule<'a>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn should_auto_trigger(
     cfg: &ActivationConfig,
     provider: &str,
     key: &str,
     has_5h: bool,
     used_5h_pct: Option<f32>,
+    resets_in_secs: Option<i64>,
     now_local_mins: u32,
     now_utc_unix: i64,
 ) -> bool {
@@ -199,7 +221,7 @@ pub fn should_auto_trigger(
     {
         return false;
     }
-    if !used_5h_pct.is_some_and(|percent| percent <= 0.5) {
+    if !used_5h_pct.is_some_and(|percent| window_is_idle(percent, resets_in_secs)) {
         return false;
     }
 
@@ -386,9 +408,42 @@ mod tests {
             accounts::DEFAULT_KEY,
             true,
             Some(0.0),
+            None,
             parse_hhmm(time).unwrap(),
             NOW,
         )
+    }
+
+    #[test]
+    fn idle_window_is_detected_from_reset_time() {
+        const H5: i64 = 300 * 60;
+        // Başlamamış: kullanım 0, çekirdek "şimdi + 5 sa" bildiriyor.
+        assert!(window_is_idle(0.0, Some(H5)));
+        assert!(window_is_idle(0.0, Some(IDLE_FRESH_WINDOW_SECONDS)));
+        // Açık pencere: kullanım 0 ama süre işliyor (ör. 4 sa 10 dk kaldı) ya da sıfırlanmaya 5 dk var.
+        assert!(!window_is_idle(0.0, Some(250 * 60)));
+        assert!(!window_is_idle(0.0, Some(5 * 60)));
+        assert!(!window_is_idle(40.0, Some(H5)));
+        // Bitmiş pencere: eski kullanım görünse de boştadır (Antigravity 1970 dahil).
+        assert!(window_is_idle(40.0, Some(0)));
+        assert!(window_is_idle(0.0, Some(-1_795_000_000)));
+        // Sıfırlanma zamanı yok: yalnız kullanıma bakılır.
+        assert!(window_is_idle(0.5, None));
+        assert!(!window_is_idle(0.51, None));
+    }
+
+    #[test]
+    fn retriggers_right_after_reset_not_five_minutes_before() {
+        let mut cfg = enabled_config();
+        cfg.master.quiet_enabled = false;
+        let acc = cfg.accounts.get_mut(DEFAULT_ACCOUNT_ID).unwrap();
+        acc.last_triggered_unix = Some(NOW - 295 * 60);
+        let at = |cfg: &ActivationConfig, resets_in| {
+            should_auto_trigger(cfg, "codex", accounts::DEFAULT_KEY, true, Some(0.0), Some(resets_in), 12 * 60, NOW)
+        };
+        assert!(!at(&cfg, 5 * 60), "eski pencere hâlâ açık");
+        assert!(at(&cfg, 0), "pencere sıfırlandı");
+        assert!(at(&cfg, 300 * 60), "boştaki pencere");
     }
 
     #[test]
@@ -502,7 +557,7 @@ mod tests {
             ("gemini", "default", true, Some(0.0), false),
         ] {
             assert_eq!(
-                should_auto_trigger(&cfg, provider, key, has_5h, used, 8 * 60, NOW),
+                should_auto_trigger(&cfg, provider, key, has_5h, used, None, 8 * 60, NOW),
                 expected,
             );
         }
